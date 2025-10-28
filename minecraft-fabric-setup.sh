@@ -4,7 +4,7 @@
 # Minecraft Fabric Server Setup Script
 # Supports: Docker (macOS) and Bare Metal Linux
 # Author: Automated Setup Script
-# Version: 1.0
+# Version: 1.1 (Fixed)
 ################################################################################
 
 set -e  # Exit on error
@@ -25,8 +25,6 @@ FABRIC_INSTALLER_URL="https://maven.fabricmc.net/net/fabricmc/fabric-installer/$
 SERVER_DIR=""
 SETUP_TYPE=""
 CONTAINER_NAME="minecraft-fabric"
-MIN_RAM=""
-MAX_RAM=""
 MIN_MEMORY=""
 MAX_MEMORY=""
 
@@ -107,108 +105,137 @@ check_command() {
 }
 
 ################################################################################
-# Environment Detection
+# Memory Detection and Configuration
 ################################################################################
 
 detect_system_memory() {
-    print_header "Detecting System Memory"
-    
+    # Silent detection - only returns values, no output
     local total_memory_mb=0
+    local total_ram_gb=0
     
-    if [[ "$OS_TYPE" == "linux" ]]; then
-        # Get total memory in MB
-        total_memory_mb=$(free -m | awk '/^Mem:/{print $2}')
-    elif [[ "$OS_TYPE" == "macos" ]]; then
-        # Get total memory in bytes, convert to MB
-        local total_memory_bytes=$(sysctl -n hw.memsize)
-        total_memory_mb=$((total_memory_bytes / 1024 / 1024))
+    if [[ "$OS_TYPE" == "macos" ]]; then
+        # macOS memory detection
+        local total_bytes=$(sysctl -n hw.memsize 2>/dev/null)
+        if [ -n "$total_bytes" ]; then
+            total_memory_mb=$((total_bytes / 1024 / 1024))
+            total_ram_gb=$(echo "scale=0; $total_bytes / 1024 / 1024 / 1024" | bc)
+        fi
+    elif [[ "$OS_TYPE" == "linux" ]]; then
+        # Linux memory detection
+        if [ -f /proc/meminfo ]; then
+            local total_kb=$(grep MemTotal /proc/meminfo | awk '{print $2}')
+            total_memory_mb=$(echo "scale=0; $total_kb / 1024" | bc)
+            total_ram_gb=$(echo "scale=0; $total_kb / 1024 / 1024" | bc)
+        fi
     fi
     
-    print_info "Total system memory: ${total_memory_mb}MB ($(echo "scale=1; $total_memory_mb/1024" | bc)GB)"
-    
-    # Calculate recommended memory allocation
-    # Leave 2GB for OS, allocate 50-75% of remaining to Minecraft
-    local available_for_mc=$((total_memory_mb - 2048))
-    
-    if [ $available_for_mc -lt 2048 ]; then
-        print_error "Insufficient memory! At least 4GB total RAM required."
-        print_error "Found: ${total_memory_mb}MB"
-        exit 1
+    if [ "$total_ram_gb" -eq 0 ]; then
+        total_ram_gb=8  # Default fallback
+        total_memory_mb=8192
     fi
     
-    # Recommended: 25% min, 50-75% max of available memory
-    local recommended_min=$((available_for_mc / 4))
-    local recommended_max=$((available_for_mc * 3 / 4))
+    # Calculate recommended allocation
+    local recommended_min_gb
+    local recommended_max_gb
     
-    # Round to nearest GB
-    recommended_min=$(((recommended_min + 512) / 1024))
-    recommended_max=$(((recommended_max + 512) / 1024))
-    
-    # Ensure minimums
-    if [ $recommended_min -lt 2 ]; then
-        recommended_min=2
+    if [ "$total_ram_gb" -le 4 ]; then
+        recommended_min_gb=1
+        recommended_max_gb=2
+    elif [ "$total_ram_gb" -le 8 ]; then
+        recommended_min_gb=2
+        recommended_max_gb=4
+    elif [ "$total_ram_gb" -le 16 ]; then
+        recommended_min_gb=4
+        recommended_max_gb=8
+    elif [ "$total_ram_gb" -le 32 ]; then
+        recommended_min_gb=6
+        recommended_max_gb=12
+    else
+        recommended_min_gb=8
+        recommended_max_gb=16
     fi
-    if [ $recommended_max -lt 4 ]; then
-        recommended_max=4
+    
+    # Ensure minimums for modded server
+    if [ $recommended_min_gb -lt 2 ]; then
+        recommended_min_gb=2
+    fi
+    if [ $recommended_max_gb -lt 4 ]; then
+        recommended_max_gb=4
     fi
     
-    print_info "Recommended allocation: ${recommended_min}G (min) to ${recommended_max}G (max)"
-    echo ""
+    # Only output the values (no text)
+    echo "$recommended_min_gb $recommended_max_gb $total_ram_gb"
 }
 
 configure_memory() {
-    detect_system_memory
+    print_header "Detecting System Memory"
+    
+    # Get memory info silently
+    local memory_info=$(detect_system_memory)
+    local recommended_min=$(echo $memory_info | awk '{print $1}')
+    local recommended_max=$(echo $memory_info | awk '{print $2}')
+    local total_ram=$(echo $memory_info | awk '{print $3}')
+    
+    # Display detected information
+    print_info "Total system RAM: ${total_ram}GB"
+    
+    if [ "$total_ram" -le 4 ]; then
+        print_warning "Low RAM detected. Minecraft server requires at least 4GB system RAM"
+    fi
+    
+    echo ""
+    print_info "Recommended RAM allocation for this system:"
+    print_info "  Minimum: ${recommended_min}GB"
+    print_info "  Maximum: ${recommended_max}GB"
+    echo ""
+    print_info "Guidelines:"
+    echo "  • Light modpack (1-5 players): 2-4GB"
+    echo "  • Medium modpack (5-10 players): 4-8GB"
+    echo "  • Heavy modpack (10-20 players): 8-16GB"
+    echo "  • Leave at least 2-4GB for your OS"
+    echo ""
     
     echo -e "${CYAN}Memory Allocation Configuration${NC}"
     echo -e "This modpack requires good RAM allocation for optimal performance."
     echo ""
     
-    if ask_yes_no "Use recommended memory settings?"; then
+    # Ask user for RAM allocation
+    if ask_yes_no "Use recommended settings (${recommended_min}GB min, ${recommended_max}GB max)?"; then
         MIN_MEMORY="${recommended_min}G"
         MAX_MEMORY="${recommended_max}G"
-        print_success "Using: ${MIN_MEMORY} (min) / ${MAX_MEMORY} (max)"
+        print_success "Using: -Xms${MIN_MEMORY} -Xmx${MAX_MEMORY}"
     else
         echo ""
         echo -e "${YELLOW}Custom Memory Configuration${NC}"
-        echo -e "Note: Minimum 2G required, 4G+ recommended for this modpack"
+        echo -e "Note: Minimum 2GB required, 4GB+ recommended for this modpack"
         echo ""
         
         while true; do
-            read -p "$(echo -e ${CYAN}Minimum memory [e.g., 2G, 4G]: ${NC})" min_mem
-            if [[ $min_mem =~ ^[0-9]+G$ ]]; then
-                local min_num=$(echo $min_mem | sed 's/G//')
-                if [ $min_num -ge 2 ]; then
-                    MIN_MEMORY=$min_mem
+            read -p "$(echo -e ${CYAN}Enter minimum RAM in GB [2-${total_ram}]: ${NC})" min_input
+            read -p "$(echo -e ${CYAN}Enter maximum RAM in GB [2-${total_ram}]: ${NC})" max_input
+            
+            # Validate input
+            if [[ "$min_input" =~ ^[0-9]+$ ]] && [[ "$max_input" =~ ^[0-9]+$ ]]; then
+                if [ "$min_input" -le "$max_input" ] && [ "$max_input" -le "$total_ram" ] && [ "$min_input" -ge 2 ]; then
+                    MIN_MEMORY="${min_input}G"
+                    MAX_MEMORY="${max_input}G"
+                    print_success "Using: -Xms${MIN_MEMORY} -Xmx${MAX_MEMORY}"
                     break
                 else
-                    print_error "Minimum must be at least 2G"
+                    print_error "Invalid values. Min must be >= 2GB, Min <= Max, and Max <= ${total_ram}GB"
                 fi
             else
-                print_error "Invalid format. Use format like: 2G, 4G, 8G"
+                print_error "Please enter valid numbers"
             fi
         done
-        
-        while true; do
-            read -p "$(echo -e ${CYAN}Maximum memory [e.g., 4G, 8G, 12G]: ${NC})" max_mem
-            if [[ $max_mem =~ ^[0-9]+G$ ]]; then
-                local max_num=$(echo $max_mem | sed 's/G//')
-                local min_num=$(echo $MIN_MEMORY | sed 's/G//')
-                if [ $max_num -ge $min_num ]; then
-                    MAX_MEMORY=$max_mem
-                    break
-                else
-                    print_error "Maximum must be >= minimum ($MIN_MEMORY)"
-                fi
-            else
-                print_error "Invalid format. Use format like: 4G, 8G, 12G"
-            fi
-        done
-        
-        print_success "Using: ${MIN_MEMORY} (min) / ${MAX_MEMORY} (max)"
     fi
     
     echo ""
 }
+
+################################################################################
+# Environment Detection
+################################################################################
 
 detect_environment() {
     print_header "Detecting Environment"
@@ -486,7 +513,7 @@ setup_linux_environment() {
     print_header "Setting Up Linux Server Environment"
     
     # Determine server directory
-    SERVER_DIR="$HOME/minecraft-server"
+    SERVER_DIR="$HOME/check/minecraft-server"
     
     if [ -d "$SERVER_DIR" ]; then
         print_warning "Server directory already exists: $SERVER_DIR"
@@ -679,35 +706,140 @@ configure_server() {
     # Check if server.properties exists
     local props_exists=false
     if [[ "$SETUP_TYPE" == "docker" ]]; then
-        docker exec $CONTAINER_NAME test -f "$work_dir/server.properties" && props_exists=true
+        docker exec $CONTAINER_NAME test -f "$work_dir/server.properties" 2>/dev/null && props_exists=true
     else
         [ -f "$work_dir/server.properties" ] && props_exists=true
     fi
     
-    if $props_exists; then
-        print_warning "server.properties already exists"
-        if ! ask_yes_no "Reconfigure server.properties?"; then
-            print_info "Keeping existing configuration"
-        else
-            configure_server_properties
-        fi
-    else
-        # Need to start server once to generate files
-        print_info "Starting server briefly to generate configuration files..."
+    # If server.properties doesn't exist, generate it first
+    if ! $props_exists; then
+        print_warning "server.properties not found. Generating configuration files..."
+        print_info "Starting server briefly to generate files (this may take 30-60 seconds)..."
+        echo ""
         
         if [[ "$SETUP_TYPE" == "docker" ]]; then
-            docker exec -d $CONTAINER_NAME bash -c "cd $work_dir && timeout 30 java -Xms2G -Xmx4G -jar fabric-server-launch.jar nogui" || true
-            sleep 35
-            docker exec $CONTAINER_NAME pkill -9 java || true
+            # Docker: Start server in background with timeout
+            print_info "Starting server in container..."
+            docker exec -d $CONTAINER_NAME bash -c "cd $work_dir && java -Xms${MIN_MEMORY} -Xmx${MAX_MEMORY} -jar fabric-server-launch.jar nogui > /tmp/init.log 2>&1" 
+            
+            # Wait for server.properties with progress indicator
+            local waited=0
+            local max_wait=90
+            echo -n "Waiting for server initialization"
+            
+            while [ $waited -lt $max_wait ]; do
+                if docker exec $CONTAINER_NAME test -f "$work_dir/server.properties" 2>/dev/null; then
+                    echo ""
+                    print_success "Configuration files generated!"
+                    
+                    # Stop the server gracefully
+                    docker exec $CONTAINER_NAME bash -c "cd $work_dir && screen -S minecraft -X stuff 'stop\n'" 2>/dev/null || true
+                    sleep 3
+                    
+                    # Force kill if still running
+                    docker exec $CONTAINER_NAME pkill -9 java 2>/dev/null || true
+                    sleep 2
+                    
+                    props_exists=true
+                    break
+                fi
+                
+                sleep 3
+                waited=$((waited + 3))
+                echo -n "."
+            done
+            echo ""
+            
+            if ! $props_exists; then
+                print_error "Timeout waiting for server initialization"
+                print_info "Checking logs..."
+                docker exec $CONTAINER_NAME cat /tmp/init.log 2>/dev/null | tail -20
+                print_warning "You may need to manually start the server once to generate files"
+                exit 1
+            fi
+            
         else
+            # Linux: Start server directly with timeout
+            print_info "Starting server..."
             cd "$work_dir"
-            timeout 30 java -Xms2G -Xmx4G -jar fabric-server-launch.jar nogui || true
-            pkill -9 java || true
+            
+            # Start server in background
+            java -Xms${MIN_MEMORY} -Xmx${MAX_MEMORY} -jar fabric-server-launch.jar nogui > /tmp/server-init.log 2>&1 &
+            local server_pid=$!
+            
+            # Wait for server.properties with progress indicator
+            local waited=0
+            local max_wait=90
+            echo -n "Waiting for server initialization"
+            
+            while [ $waited -lt $max_wait ]; do
+                if [ -f "$work_dir/server.properties" ]; then
+                    echo ""
+                    print_success "Configuration files generated!"
+                    
+                    # Stop the server
+                    kill $server_pid 2>/dev/null || true
+                    sleep 2
+                    pkill -9 java 2>/dev/null || true
+                    sleep 2
+                    
+                    props_exists=true
+                    break
+                fi
+                
+                # Check if process is still running
+                if ! ps -p $server_pid > /dev/null 2>&1; then
+                    echo ""
+                    print_error "Server process died unexpectedly"
+                    print_info "Checking logs..."
+                    tail -20 /tmp/server-init.log
+                    exit 1
+                fi
+                
+                sleep 3
+                waited=$((waited + 3))
+                echo -n "."
+            done
+            echo ""
+            
+            if ! $props_exists; then
+                print_error "Timeout waiting for server initialization"
+                print_info "Checking logs..."
+                tail -20 /tmp/server-init.log
+                print_warning "You may need to manually start the server once to generate files"
+                kill $server_pid 2>/dev/null || true
+                pkill -9 java 2>/dev/null || true
+                exit 1
+            fi
         fi
-        
-        print_success "Configuration files generated"
-        configure_server_properties
     fi
+    
+    # Verify file now exists
+    if [[ "$SETUP_TYPE" == "docker" ]]; then
+        if ! docker exec $CONTAINER_NAME test -f "$work_dir/server.properties" 2>/dev/null; then
+            print_error "server.properties still not found after generation attempt"
+            exit 1
+        fi
+    else
+        if [ ! -f "$work_dir/server.properties" ]; then
+            print_error "server.properties still not found after generation attempt"
+            exit 1
+        fi
+    fi
+    
+    print_success "server.properties confirmed present"
+    
+    # Ask if user wants to reconfigure (if file existed before)
+    if $props_exists && [ "$props_exists" != "false" ]; then
+        if ! ask_yes_no "server.properties exists. Reconfigure?"; then
+            print_info "Keeping existing configuration"
+            create_start_script
+            return
+        fi
+    fi
+    
+    # Now configure the properties file
+    configure_server_properties
     
     # Create start script
     create_start_script
@@ -1021,6 +1153,9 @@ print_summary() {
     echo -e "${CYAN}  • And ${#MODS[@]} more...${NC}"
     
     echo ""
+    echo -e "${YELLOW}Memory Allocation:${NC} ${MIN_MEMORY} (min) / ${MAX_MEMORY} (max)"
+    
+    echo ""
     echo -e "${YELLOW}Next Steps:${NC}"
     echo -e "  1. Connect to server in Minecraft"
     echo -e "  2. Make yourself admin: ${CYAN}op YourUsername${NC}"
@@ -1052,21 +1187,40 @@ main() {
     
     press_enter
     
-    # Run setup steps
-    detect_environment
-    select_setup_type
-    configure_memory
-    check_prerequisites
+    # Run setup steps with error handling
+    detect_environment || { print_error "Failed to detect environment"; exit 1; }
+    select_setup_type || { print_error "Failed to select setup type"; exit 1; }
+    configure_memory || { print_error "Failed to configure memory"; exit 1; }
+    check_prerequisites || { print_error "Failed prerequisite check"; exit 1; }
     
     if [[ "$SETUP_TYPE" == "docker" ]]; then
-        setup_docker_environment
+        setup_docker_environment || { print_error "Failed to setup Docker environment"; exit 1; }
     else
-        setup_linux_environment
+        setup_linux_environment || { print_error "Failed to setup Linux environment"; exit 1; }
     fi
     
-    install_fabric_server
-    install_mods
-    configure_server
+    install_fabric_server || { print_error "Failed to install Fabric server"; exit 1; }
+    install_mods || { print_error "Failed to install mods"; exit 1; }
+    
+    # Configure server (this is where the fix is applied)
+    configure_server || { 
+        print_error "Failed to configure server"
+        echo ""
+        print_warning "Troubleshooting tips:"
+        echo "  1. Check if Java 21 is properly installed"
+        echo "  2. Verify EULA was accepted"
+        echo "  3. Check available disk space"
+        echo "  4. Review logs at /tmp/server-init.log"
+        echo ""
+        if ask_yes_no "Do you want to see the initialization logs?"; then
+            if [[ "$SETUP_TYPE" == "docker" ]]; then
+                docker exec $CONTAINER_NAME cat /tmp/init.log 2>/dev/null || echo "No logs found"
+            else
+                cat /tmp/server-init.log 2>/dev/null || echo "No logs found"
+            fi
+        fi
+        exit 1
+    }
     
     if [[ "$SETUP_TYPE" == "linux" ]]; then
         create_systemd_service
